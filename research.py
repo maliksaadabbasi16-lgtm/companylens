@@ -12,14 +12,14 @@ import socket
 import ssl
 import time
 from threading import BoundedSemaphore
-from urllib.parse import urljoin, urlsplit, urlunsplit, quote
+from urllib.parse import urljoin, urlsplit, urlunsplit, quote, urlencode
 from urllib.robotparser import RobotFileParser
 
-USER_AGENT = "CompanyLensResearch/1.0 (public company information reader)"
+USER_AGENT = "CompanyLensResearch/1.1 (public company information reader)"
 BOT_NAME = "CompanyLensResearch"
 MAX_BODY = 1_500_000
-MAX_REQUESTS = 16
-MAX_SECONDS = 48
+MAX_REQUESTS = 20
+MAX_SECONDS = 60
 SLOTS = BoundedSemaphore(2)
 MISSING = "Not found in accessible sources"
 FIELDS = ("Company name", "Business activities", "Established", "CEO", "Founder",
@@ -120,7 +120,13 @@ class SafeReader:
                 if u.scheme == "https" else http.client.HTTPConnection(u.hostname, port, timeout=timeout))
         # Pin to a validated numeric address while preserving original Host and TLS SNI.
         def pinned(_address, timeout=timeout, source_address=None):
-            return socket.create_connection((ips[0], port), timeout, source_address)
+            last = None
+            for ip in ips[:3]:
+                try:
+                    return socket.create_connection((ip, port), min(timeout, max(.1, self.remaining())), source_address)
+                except OSError as exc:
+                    last = exc
+            raise last or OSError("No public address responded.")
         conn._create_connection = pinned
         try:
             conn.request("GET", u.path or "/", headers={
@@ -346,21 +352,27 @@ class Report:
             first = f"{company} could not be linked to a confirmed company name in the accessible sources."
         description = self.display("Business activities")
         if description != MISSING:
-            first += f" Its published business description is: “{description.rstrip('.')}.”"
+            first += f" Its available business description is: “{description.rstrip('.')}.”"
         else:
             first += " Its business activities could not be reliably identified."
-        labels = [("Established", "establishment date"), ("CEO", "CEO"), ("Founder", "founder"),
-                  ("Co-founder", "co-founder"), ("Owner / parent company", "owner or parent company")]
-        details = "; ".join(f"{label}: {self.display(key)}" for key, label in labels)
-        first += f" Available leadership and establishment information — {details}."
-        labels2 = [("Business phone", "business phone"), ("Business email", "business email"),
-                   ("Headquarters", "headquarters / published address"), ("Customer rating", "customer rating")]
-        details2 = "; ".join(f"{label}: {self.display(key)}" for key, label in labels2)
-        second = f"Published contact and reputation information — {details2}. "
-        ratings = self.facts["Customer rating"]
-        if ratings:
+        labels = [("Established", "Establishment"), ("CEO", "CEO"), ("Founder", "Founder"),
+                  ("Co-founder", "Co-founder"), ("Owner / parent company", "Owner or parent company")]
+        known = [f"{label}: {self.display(key)}" for key, label in labels if self.facts[key]]
+        if known:
+            first += " " + "; ".join(known) + "."
+        missing = [label for key, label in labels if not self.facts[key]]
+        if missing:
+            first += " Not found: " + ", ".join(missing) + "."
+        labels2 = [("Business phone", "Business phone"), ("Business email", "Business email"),
+                   ("Headquarters", "Headquarters / published address"), ("Customer rating", "Customer rating")]
+        contacts = [f"{label}: {self.display(key)}" for key, label in labels2 if self.facts[key]]
+        second = "Published contact and reputation information: " + ("; ".join(contacts) if contacts else "none found in accessible sources") + ". "
+        missing2 = [label for key, label in labels2 if not self.facts[key]]
+        if missing2 and contacts:
+            second += "Not found: " + ", ".join(missing2) + ". "
+        if self.facts["Customer rating"]:
             second += "The rating is reported by the linked source, not independently calculated or verified. "
-        second += f"This overview is based on {len(self.pages)} accessible page(s); missing information is not guessed. Where sources disagree, review the evidence below."
+        second += f"This overview is based on {len(self.pages)} accessible source(s); missing information is not guessed. Where sources disagree, review the evidence below."
         return first + "\n\n" + second
 
 
@@ -481,6 +493,12 @@ def text_facts(report, parser, url, official):
                 name = match.group(1).strip()
                 report.add("Company name", name, url, line, kind)
                 break
+    if official and not report.facts["Company name"]:
+        label = clean(parser.meta.get("og:site_name", ""), 100)
+        token = re.sub(r"[^a-z0-9]", "", label.casefold())
+        host = re.sub(r"[^a-z0-9]", "", domain(url).split(".")[0].casefold())
+        if label and len(host) >= 4 and token and (host in token or token == host):
+            report.add("Company name", label, url, f"Website-reported name (og:site_name): {label}; not a verified legal name.", kind)
     company_names = report.values("Company name")
     # External pages are only eligible for named company-specific statements.
     def relevant(line):
@@ -552,6 +570,45 @@ def text_facts(report, parser, url, official):
                     report.add("Business email", match.group(), url, f"Email link: {match.group()}", kind)
 
 
+def independent_rating(report, parser, url):
+    target = report.resolved or report.submitted
+    for data in parser.jsonld:
+        for node in walk_json(data):
+            raw_types = node.get("@type", [])
+            types = [raw_types] if isinstance(raw_types, str) else raw_types if isinstance(raw_types, list) else []
+            if not any(isinstance(t,str) and t.rsplit("/",1)[-1].lower() in ORG_TYPES for t in types):
+                continue
+            websites = [node.get("url")]
+            same_as = node.get("sameAs", [])
+            websites += same_as if isinstance(same_as,list) else [same_as]
+            matched = False
+            for website in websites:
+                if not isinstance(website,str):
+                    continue
+                try:
+                    if same_site(normalize_url(website), target):
+                        matched = True
+                        break
+                except ResearchError:
+                    pass
+            if not matched:
+                continue
+            rating = node.get("aggregateRating")
+            if not isinstance(rating,dict):
+                continue
+            try:
+                score = float(rating.get("ratingValue"))
+                scale = float(rating.get("bestRating",5))
+                if not 0 <= score <= scale or not 0 < scale <= 100:
+                    continue
+                count = rating.get("reviewCount", rating.get("ratingCount"))
+                count_text = f"; {int(count)} reviews/ratings" if count is not None and str(count).isdigit() else "; count not disclosed"
+                value = f"{score:g}/{scale:g}{count_text} ({domain(url)})"
+                report.add("Customer rating",value,url,f"Organization aggregateRating, matched website: {value}","Independent review-page structured data")
+            except (TypeError,ValueError,OverflowError):
+                continue
+
+
 def internal_candidates(parser, page_url):
     choices = {}
     for href, label in parser.links:
@@ -574,6 +631,268 @@ def internal_candidates(parser, page_url):
     return sorted(choices, key=lambda u: -choices[u])[:4]
 
 
+# Independent, no-key knowledge-base lookup. The fixed HTTPS endpoint is not
+# controlled by the submitted URL. Search results are only identity candidates.
+# A current P856 (official website) domain match and organization evidence are
+# mandatory before any company claim is accepted.
+WIKIDATA_API = "https://www.wikidata.org/w/api.php"
+WIKIDATA_KIND = "Wikidata (community-maintained; check statement references)"
+
+
+def wikidata_json(params, timeout=5):
+    from urllib.request import Request, build_opener, HTTPRedirectHandler
+    from urllib.error import URLError, HTTPError
+    class NoRedirect(HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            return None
+    query = {"format": "json", "formatversion": "2", "maxlag": "5", **params}
+    # A fixed HTTPS API endpoint; the user cannot influence hostname/port.
+    # Honors the host's configured Internet proxy, if any. No redirects/cookies.
+    request = Request(WIKIDATA_API + "?" + urlencode(query), headers={
+        "User-Agent": "CompanyLensResearch/1.1 (https://websiteanalyzer.streamlit.app/; read-only public company research)",
+        "Accept": "application/json", "Accept-Encoding": "identity"})
+    try:
+        with build_opener(NoRedirect()).open(request, timeout=timeout) as response:
+            raw = bytearray()
+            deadline = time.monotonic() + timeout
+            while len(raw) <= 8_000_000:
+                if time.monotonic() > deadline:
+                    raise ResearchError("Wikidata response timed out.")
+                chunk = response.read(min(16384, 8_000_001 - len(raw)))
+                if not chunk:
+                    break
+                raw.extend(chunk)
+        if len(raw) > 8_000_000:
+            raise ResearchError("Wikidata response exceeded the size limit.")
+        data = json.loads(raw)
+        if not isinstance(data, dict) or data.get("error"):
+            raise ResearchError("Wikidata returned an API error.")
+        return data
+    except HTTPError as exc:
+        raise ResearchError(f"Wikidata returned HTTP {exc.code}.") from None
+    except (URLError, http.client.HTTPException, ValueError, OSError):
+        raise ResearchError("Wikidata service could not be reached.") from None
+
+
+def wd_value(statement):
+    return statement.get("mainsnak", {}).get("datavalue", {}).get("value")
+
+
+def wd_time(value):
+    """Preserve the recorded Wikidata precision rather than inventing day/month."""
+    if not isinstance(value, dict):
+        return ""
+    raw = value.get("time", "")
+    match = re.match(r"^\+(\d{4})-(\d{2})-(\d{2})T", raw)
+    if not match or value.get("calendarmodel", "").rsplit("/", 1)[-1] not in ("", "Q1985727"):
+        return ""
+    year, month, day = map(int, match.groups())
+    precision = value.get("precision", 0)
+    try:
+        if precision >= 11:
+            return datetime(year, month, day).strftime("%d %B %Y").lstrip("0")
+        if precision == 10:
+            return datetime(year, month, 1).strftime("%B %Y")
+        if precision == 9:
+            return str(year)
+    except ValueError:
+        pass
+    return ""
+
+
+def wd_current(statement, today=None):
+    if statement.get("rank") == "deprecated":
+        return False
+    today = today or datetime.now(timezone.utc).date()
+    qualifiers = statement.get("qualifiers", {})
+    # Identity/leadership facts with an end date at or before today are historical.
+    # For year/month precision use the end of that period to avoid premature exclusion.
+    for key, is_end in (("P582", True), ("P580", False)):
+        for snak in qualifiers.get(key, []):
+            value = snak.get("datavalue", {}).get("value", {})
+            if not isinstance(value, dict):
+                continue
+            raw = value.get("time", "")
+            m = re.match(r"^\+(\d{4})-(\d{2})-(\d{2})T", raw)
+            if not m:
+                continue
+            y, mo, d = map(int, m.groups())
+            try:
+                precision = value.get("precision", 0)
+                if precision < 9:
+                    continue
+                if precision == 9:
+                    boundary = datetime(y, 12 if is_end else 1, 31 if is_end else 1).date()
+                elif precision == 10:
+                    import calendar
+                    boundary = datetime(y, mo, calendar.monthrange(y, mo)[1] if is_end else 1).date()
+                else:
+                    boundary = datetime(y, mo, d).date()
+                if (is_end and boundary <= today) or (not is_end and boundary > today):
+                    return False
+            except ValueError:
+                continue
+    return True
+
+
+def wd_statements(entity, prop, current=False):
+    statements = [s for s in entity.get("claims", {}).get(prop, [])
+                  if isinstance(s, dict) and s.get("rank") != "deprecated" and wd_value(s) is not None
+                  and (not current or wd_current(s))]
+    preferred = [s for s in statements if s.get("rank") == "preferred"]
+    return preferred or statements
+
+
+def wd_label(entity):
+    return clean(entity.get("labels", {}).get("en", {}).get("value", ""), 180)
+
+
+def wd_site_match(entity, target_urls):
+    for s in wd_statements(entity, "P856", current=True):
+        website = wd_value(s)
+        if not isinstance(website, str):
+            continue
+        try:
+            if any(same_site(normalize_url(website), url) for url in target_urls):
+                return True
+        except ResearchError:
+            continue
+    return False
+
+
+def wd_is_company(entity):
+    # Avoid mistaking a person, song, product, or article sharing a publisher's
+    # website for the actual company. Require business traits or organization
+    # language, and reject obvious human records.
+    claims = entity.get("claims", {})
+    if "P21" in claims or "P569" in claims:
+        return False
+    description = entity.get("descriptions", {}).get("en", {}).get("value", "")
+    return bool(any(claims.get(p) for p in ("P159", "P169", "P112", "P452", "P749"))
+                or re.search(r"\b(company|corporation|business|bank|organization|organisation|firm|enterprise|retailer|manufacturer|publisher|university|agency)\b", description, re.I))
+
+
+def wd_search_terms(report):
+    seed = domain(report.resolved or report.submitted)
+    parts = seed.split(".")
+    # Handle the common country-code second-level domains, without inferring
+    # organization identity from the domain itself.
+    index = -3 if len(parts) >= 3 and parts[-2] in ("co", "com", "org", "net", "ac", "gov") and len(parts[-1]) == 2 else -2
+    brand = parts[index].replace("-", " ") if len(parts) >= abs(index) else seed
+    candidates = []
+    if report.values("Company name"):
+        candidates.append(report.values("Company name")[0])
+    candidates.append(brand)
+    if report.site_label:
+        label = re.split(r"\s+[|–—-]\s+", report.site_label.strip(), maxsplit=1)[0]
+        if 2 <= len(label) <= 80 and not re.search(r"\b(home|welcome|official website|access denied|just a moment)\b", label, re.I):
+            candidates.append(label)
+    seen = set()
+    return [c for c in candidates if c and not (c.casefold() in seen or seen.add(c.casefold()))][:2]
+
+
+def lookup_wikidata(report, remaining, api=wikidata_json):
+    """Add source-linked facts from an exact, current official-website match."""
+    end = time.monotonic() + min(15, max(0, remaining() - 10))
+    def ask(params):
+        limit = min(5, end - time.monotonic(), remaining())
+        if limit < 0.5:
+            raise ResearchError("Wikidata lookup timed out.")
+        return api(params, timeout=limit)
+    targets = [report.submitted]
+    if report.resolved:
+        targets.append(report.resolved)
+    selected = None
+    api_success = False
+    for term in wd_search_terms(report):
+        if end - time.monotonic() < 1:
+            break
+        try:
+            candidates = ask({"action": "wbsearchentities", "search": term, "language": "en", "uselang": "en", "type": "item", "limit": 8})
+            api_success = True
+            ids = [x.get("id") for x in candidates.get("search", []) if re.fullmatch(r"Q[1-9]\d*", str(x.get("id", "")))]
+            if not ids:
+                continue
+            entities = ask({"action": "wbgetentities", "ids": "|".join(ids),
+                            "props": "labels|descriptions|claims", "languages": "en", "languagefallback": "1"}).get("entities", {})
+            matches = [entity for entity in entities.values() if wd_is_company(entity) and wd_site_match(entity, targets)]
+            if len(matches) > 1 and report.values("Company name"):
+                known = {s.casefold() for s in report.values("Company name")}
+                exact = [e for e in matches if wd_label(e).casefold() in known]
+                if len(exact) == 1:
+                    matches = exact
+            if len(matches) == 1:
+                selected = matches[0]
+                break
+        except ResearchError:
+            # Continue to another candidate when budget allows.
+            continue
+    if not selected:
+        return "no_match" if api_success else "unavailable"
+    qid = selected.get("id", "")
+    if not re.fullmatch(r"Q[1-9]\d*", qid):
+        return "no_match"
+    base = f"https://www.wikidata.org/wiki/{qid}"
+    label = wd_label(selected)
+    if not label:
+        return "no_match"
+    report.pages[base] = "Wikidata company record (official domain matched)"
+    report.add("Company name", label, base, "Official website matched in Wikidata property P856.", WIKIDATA_KIND)
+    desc = clean(selected.get("descriptions", {}).get("en", {}).get("value", ""), 250)
+    if desc and not report.facts["Business activities"]:
+        report.add("Business activities", desc, base, f"Wikidata description: {desc}", WIKIDATA_KIND)
+    for s in wd_statements(selected, "P571"):
+        date = wd_time(wd_value(s))
+        if date:
+            report.add("Established", date, base + "#P571", f"Inception (P571): {date}", WIKIDATA_KIND)
+    # Retrieve human/location/organization labels in one small API request.
+    properties = {"P169": "CEO", "P112": "Founder", "P749": "Owner / parent company",
+                  "P127": "Owner / parent company", "P159": "Headquarters", "P452": "Business activities"}
+    records = []
+    for prop, key in properties.items():
+        for statement in wd_statements(selected, prop, current=prop != "P112"):
+            val = wd_value(statement)
+            if isinstance(val, dict) and re.fullmatch(r"Q[1-9]\d*", str(val.get("id", ""))):
+                records.append((prop, key, val["id"]))
+    labels = {}
+    if records:
+        ids = list(dict.fromkeys(q for _, _, q in records))[:50]
+        try:
+            result = ask({"action": "wbgetentities", "ids": "|".join(ids),
+                          "props": "labels", "languages": "en", "languagefallback": "1"})
+            labels = {q: wd_label(e) for q, e in result.get("entities", {}).items()}
+        except ResearchError:
+            report.notices.append("The company record was found, but some people or location labels could not be retrieved.")
+    founders = list(dict.fromkeys(q for p, _, q in records if p == "P112" and labels.get(q)))
+    for prop, key, linked in records:
+        val = labels.get(linked)
+        if not val:
+            continue
+        if prop == "P127":
+            val += " (listed owner; sole ownership not established)"
+        if prop == "P749":
+            val += " (listed parent organization)"
+        if prop == "P452":
+            val = "Industry: " + val
+        report.add(key, val, base + "#" + prop, f"{prop}: {val}", WIKIDATA_KIND)
+        if prop == "P112" and len(founders) > 1:
+            report.add("Co-founder", val, base + "#P112", f"Listed jointly with other founders: {val}", WIKIDATA_KIND)
+    # These are properties of the matched organization, not of individuals.
+    for prop, key in (("P1329", "Business phone"), ("P968", "Business email")):
+        for s in wd_statements(selected, prop, current=True):
+            val = wd_value(s)
+            if not isinstance(val, str):
+                continue
+            if prop == "P1329":
+                value = valid_phone(val)
+            else:
+                m = EMAIL.fullmatch(val.removeprefix("mailto:").strip())
+                value = m.group() if m else ""
+            if value:
+                report.add(key, value, base + "#" + prop, f"Published organization contact ({prop}): {value}", WIKIDATA_KIND)
+    return "matched"
+
+
 def public_search(query):
     # No credentials or API subscription. Engines can rate-limit/block this client.
     try:
@@ -591,7 +910,7 @@ def public_search(query):
     return found, True
 
 
-def research(raw_url, progress=lambda _: None, reader_factory=SafeReader, search=public_search):
+def research(raw_url, progress=lambda _: None, reader_factory=SafeReader, search=public_search, knowledge=lookup_wikidata):
     url = normalize_url(raw_url)
     if not SLOTS.acquire(blocking=False):
         raise ResearchError("The free server is busy. Please try again shortly.")
@@ -599,6 +918,8 @@ def research(raw_url, progress=lambda _: None, reader_factory=SafeReader, search
         report = Report(url)
         reader = reader_factory()
         progress("Reading the submitted website…")
+        page = None
+        final = url
         try:
             final, html = reader.fetch(url)
             if final != url and not same_site(final, url):
@@ -609,9 +930,19 @@ def research(raw_url, progress=lambda _: None, reader_factory=SafeReader, search
             report.pages[final] = "Submitted website"
             extract_structured(report, page, final)
             text_facts(report, page, final, True)
+        except (ResearchError, ValueError, RecursionError) as exc:
+            report.notices.append(f"Submitted website could not be read: {exc}")
+        progress("Checking Wikidata for an independent company record…")
+        try:
+            status = knowledge(report, reader.remaining)
+            if status == "unavailable":
+                report.notices.append("Wikidata lookup unavailable; website and search sources will still be checked.")
+        except (ResearchError, ValueError, TypeError, KeyError, AttributeError):
+            report.notices.append("Independent company record lookup could not complete.")
+        if page is not None:
             progress("Checking company, contact and leadership pages…")
-            for candidate in internal_candidates(page, final):
-                if reader.remaining() < 8:
+            for candidate in internal_candidates(page, final)[:3]:
+                if reader.remaining() < 20:
                     break
                 try:
                     actual, body = reader.fetch(candidate)
@@ -623,12 +954,10 @@ def research(raw_url, progress=lambda _: None, reader_factory=SafeReader, search
                     text_facts(report, parsed, actual, True)
                 except (ResearchError, ValueError, RecursionError):
                     continue
-        except (ResearchError, ValueError, RecursionError) as exc:
-            report.notices.append(f"Submitted website could not be read: {exc}")
         progress("Looking for independent public sources…")
         seed = domain(report.resolved or url)
         # Only domain and company name are sent to the search provider; no query parameters/history.
-        queries = [f'"{seed}" company founder CEO contact rating']
+        queries = [f'site:{seed} contact phone email about company', f'"{seed}" company founder CEO headquarters rating']
         if report.values("Company name"):
             queries.append(f'"{report.values("Company name")[0]}" founded CEO owner customer reviews')
         elif report.site_label:
@@ -636,7 +965,7 @@ def research(raw_url, progress=lambda _: None, reader_factory=SafeReader, search
         successes = 0
         seen = set()
         for query in queries:
-            if reader.remaining() < 8:
+            if reader.remaining() < 10:
                 break
             try:
                 results, ok = search(query)
@@ -648,17 +977,17 @@ def research(raw_url, progress=lambda _: None, reader_factory=SafeReader, search
                     report.leads.append(lead)
                     seen.add(lead["url"])
         if not successes:
-            report.notices.append("Independent web search was unavailable or timed out. Results may be limited to the submitted website.")
+            report.notices.append("Independent web search was unavailable or timed out. Results may be limited to the company website and Wikidata records.")
         elif not report.leads:
             report.notices.append("Independent web search returned no candidate sources.")
         # Read a few independent candidates. Require an explicit link back to the submitted website
         # and an established organization name before accepting any external facts.
-        if report.values("Company name"):
+        if report.leads:
             checked = 0
             for lead in report.leads:
                 if checked >= 3 or reader.remaining() < 8:
                     break
-                if same_site(lead["url"], report.resolved or url):
+                if lead["url"] in report.pages:
                     continue
                 checked += 1
                 try:
@@ -666,6 +995,11 @@ def research(raw_url, progress=lambda _: None, reader_factory=SafeReader, search
                     if actual in report.pages:
                         continue
                     parsed = PageParser().finish(body)
+                    if same_site(actual, report.resolved or url):
+                        report.pages[actual] = "Company website (search-discovered)"
+                        extract_structured(report, parsed, actual)
+                        text_facts(report, parsed, actual, True)
+                        continue
                     linked = False
                     for href, _ in parsed.links:
                         try:
@@ -677,6 +1011,7 @@ def research(raw_url, progress=lambda _: None, reader_factory=SafeReader, search
                     if linked and any(n.casefold() in " ".join(parsed.lines).casefold() for n in report.values("Company name")):
                         report.pages[actual] = "Independent page linked to company"
                         text_facts(report, parsed, actual, False)
+                        independent_rating(report, parsed, actual)
                 except (ResearchError, ValueError, RecursionError):
                     continue
         progress("Preparing the two-paragraph overview…")

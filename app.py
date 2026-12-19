@@ -34,7 +34,7 @@ st.markdown("""
     }
 </style>
 <div class="brand"><div class="brand-mark" aria-hidden="true">◎</div>
-<div><div class="brand-name">CompanyLens</div><div class="brand-tag">Public company intelligence</div></div></div>
+<div><div class="brand-name">CompanyLens</div><div class="brand-tag">Public company intelligence · v1.1</div></div></div>
 <div class="hero"><div class="section-kicker">Website research</div><h1>Understand the company<br>behind any website.</h1>
 <p>Enter a public business URL to discover what the company does, who leads it, when it was founded, how to contact it, and its published customer rating.</p></div>
 """, unsafe_allow_html=True)
@@ -81,7 +81,7 @@ else:
     st.text(report.resolved or report.submitted)
     stats = st.columns(3)
     stats[0].metric("Fields reported", f"{found}/{len(FIELDS)}")
-    stats[1].metric("Pages read", len(report.pages))
+    stats[1].metric("Sources read", len(report.pages))
     stats[2].metric("Search leads", len(report.leads))
     st.caption("Research time: " + report.at + " · Reported facts are not a verification of legal ownership.")
     for notice in report.notices:
@@ -118,7 +118,7 @@ else:
                 st.text(e.excerpt)
                 st.link_button(f"Open {key.lower()} source {number}", e.url)
     if report.pages:
-        with st.expander(f"All accessible pages ({len(report.pages)})"):
+        with st.expander(f"All accessible sources ({len(report.pages)})"):
             for i, (link, role) in enumerate(report.pages.items(), 1):
                 st.caption(role)
                 st.link_button(f"Open page {i}", link)
